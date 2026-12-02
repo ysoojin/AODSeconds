@@ -1,0 +1,9 @@
+Package: com.designerseconds.companion
+Name: DesignerSeconds
+Version: 0.1.0
+Architecture: iphoneos-arm64e
+Description: Companion for Designer 1.5.5 lock screen seconds refresh.
+Maintainer: DesignerSeconds Project
+Author: DesignerSeconds Project
+Section: Tweaks
+Depends: mobilesubstrate, preferenceloader, com.junesiphone.designer (>= 1.5.5), firmware (>= 17.0), firmware (<< 18.0)
