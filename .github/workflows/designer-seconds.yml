@@ -1,0 +1,72 @@
+name: Build DesignerSeconds RootHide DEB
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'DesignerSeconds/**'
+      - '.github/workflows/designer-seconds.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      THEOS: ${{ github.workspace }}/.theos
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install ldid xz make dpkg
+
+      - name: Set up RootHide Theos
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/roothide/theos.git "$THEOS"
+          git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/theos-sdks"
+          mkdir -p "$THEOS/sdks"
+          cp -R "$RUNNER_TEMP/theos-sdks"/*.sdk "$THEOS/sdks/"
+          xcodebuild -version
+
+      - name: Build RootHide package
+        working-directory: DesignerSeconds
+        shell: bash
+        run: |
+          set -euo pipefail
+          gmake clean package THEOS_PACKAGE_SCHEME=roothide FINALPACKAGE=1
+          shopt -s nullglob
+          debs=(packages/*_iphoneos-arm64e.deb)
+          test "${#debs[@]}" -gt 0
+          for deb in "${debs[@]}"; do
+            test "$(dpkg-deb -f "$deb" Architecture)" = iphoneos-arm64e
+            dpkg-deb -c "$deb"
+          done
+
+      - name: Publish DEB directly to GitHub Releases
+        working-directory: DesignerSeconds
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(packages/*_iphoneos-arm64e.deb)
+          test "${#debs[@]}" -gt 0
+          version="$(dpkg-deb -f "${debs[0]}" Version)"
+          tag="designerseconds-roothide-v${version}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${debs[@]}" --clobber
+          else
+            gh release create "$tag" "${debs[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "DesignerSeconds RootHide v${version}" \
+              --notes "Independent Designer 1.5.5 refresh companion for iOS 17 RootHide. Experimental; physical device testing required."
+          fi
+          echo "Release: https://github.com/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
