@@ -50,6 +50,15 @@ jobs:
           for deb in "${debs[@]}"; do
             test "$(dpkg-deb -f "$deb" Architecture)" = iphoneos-arm64e
             dpkg-deb -c "$deb"
+            extracted="$(mktemp -d)"
+            dpkg-deb -x "$deb" "$extracted"
+            bundle="$(find "$extracted" -type d -name AODSecondsSettings.bundle -print -quit)"
+            test -n "$bundle"
+            test -f "$bundle/AODSecondsSettings"
+            test -f "$bundle/Info.plist"
+            test -f "$bundle/Root.plist"
+            plutil -lint "$bundle/Info.plist" "$bundle/Root.plist"
+            rm -rf "$extracted"
           done
 
       - name: Publish DEB directly to GitHub Releases
@@ -70,6 +79,6 @@ jobs:
             gh release create "$tag" "${debs[@]}" \
               --target "$GITHUB_SHA" \
               --title "AODSeconds RootHide v${version}" \
-              --notes "Native RootHide AODSeconds build for iOS 17. Package ID is com.aodseconds starting with v0.4.4. Uninstall the previous package before migrating. Compatibility depends on device and jailbreak environment."
+              --notes "Native RootHide AODSeconds build for iOS 17. Package ID is com.aodseconds. Uninstall the old package ID before migrating; the settings bundle was refreshed in v0.4.5. Compatibility depends on device and jailbreak environment."
           fi
           echo "Release: https://github.com/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
