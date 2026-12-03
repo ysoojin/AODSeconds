@@ -1,8 +1,8 @@
 Package: com.designerseconds.companion
 Name: DesignerSeconds
-Version: 0.1.0
+Version: 0.1.1
 Architecture: iphoneos-arm64e
-Description: Companion for Designer 1.5.5 lock screen seconds refresh.
+Description: Companion for Designer 1.5.5 lock screen and AOD seconds refresh with AODSeconds.
 Maintainer: DesignerSeconds Project
 Author: DesignerSeconds Project
 Section: Tweaks
