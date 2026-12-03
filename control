@@ -1,6 +1,6 @@
 Package: com.aodseconds
 Name: AODSeconds
-Version: 0.4.4
+Version: 0.4.5
 Architecture: iphoneos-arm64e
 Description: Native clock sixty updates per minute for use alongside LockSeconds.
 Maintainer: AODSeconds Project
