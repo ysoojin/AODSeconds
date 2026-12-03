@@ -70,6 +70,6 @@ jobs:
             gh release create "$tag" "${debs[@]}" \
               --target "$GITHUB_SHA" \
               --title "AODSeconds RootHide v${version}" \
-              --notes "Native RootHide AODSeconds build for iOS 17. Package ID is unchanged for upgrades. Compatibility depends on device and jailbreak environment."
+              --notes "Native RootHide AODSeconds build for iOS 17. Package ID is com.aodseconds starting with v0.4.4. Uninstall the previous package before migrating. Compatibility depends on device and jailbreak environment."
           fi
           echo "Release: https://github.com/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
