@@ -9,6 +9,10 @@ static NSTimer *refreshTimer;
 static NSDate *renderDate;
 static NSTimeInterval lastSecond=-1;
 static BOOL refreshing=NO, dateHookInstalled=NO, frameHookInstalled=NO;
+static BOOL secondsHookInstalled=NO, labelHooksInstalled=NO;
+static NSMapTable *secondsLabels;
+static NSUInteger observedFrames=0, rememberedLabels=0;
+static __weak id lastDesignerController;
 static NSUInteger liveCalls=0, frameCalls=0, formatCalls=0, misses=0, errors=0;
 static NSString *const settingsPath=@"/var/mobile/Media/DesignerSeconds-settings.plist";
 static NSString *const logPath=@"/var/mobile/Media/DesignerSeconds-diagnostic.txt";
@@ -46,29 +50,84 @@ static BOOL belongsToLockView(UIView *view, id root, id home, BOOL frame) {
     } else if(!view.window && ![root isKindOfClass:[UIView class]]) return NO;
     return YES;
 }
+static BOOL hasSeconds(id element) {
+    if(![element isKindOfClass:[NSDictionary class]]) return NO;
+    return [[element description] rangeOfString:@"[seconds]" options:NSCaseInsensitiveSearch].location!=NSNotFound;
+}
+static void rememberLabel(id controller,id view,id element,BOOL attributed) {
+    if(![NSThread isMainThread] || ![view isKindOfClass:[UILabel class]] || !hasSeconds(element)) return;
+    lastDesignerController=controller;
+    if(!secondsLabels) secondsLabels=[NSMapTable weakToStrongObjectsMapTable];
+    if(![secondsLabels objectForKey:view] && ++rememberedLabels<=8) logLine(@"Remembered native Designer seconds label");
+    [secondsLabels setObject:@{@"element":element,@"attributed":@(attributed)} forKey:view];
+}
+%group DesignerLabels
+%hook DesignerController
+- (void)updateUILabelEverySecond:(id)view withElementDict:(id)element {
+    %orig;
+    if(!refreshing) rememberLabel(self,view,element,NO);
+}
+- (void)updateDataAttrEverySecond:(id)view withElementDict:(id)element {
+    %orig;
+    if(!refreshing) rememberLabel(self,view,element,YES);
+}
+%end
+%end
+%group DesignerSecondsDate
+%hook DesignerDates
++ (id)seconds {
+    if(![NSThread isMainThread] || !renderDate) return %orig;
+    NSInteger sec=[[NSCalendar currentCalendar] component:NSCalendarUnitSecond fromDate:renderDate];
+    return [NSString stringWithFormat:@"%02ld",(long)sec];
+}
+%end
+%end
 static void refresh(NSDate *date, BOOL frame) {
-    if(refreshing || ![NSThread isMainThread] || !dateHookInstalled || !date) return;
+    if(refreshing || ![NSThread isMainThread] || (!dateHookInstalled && !secondsHookInstalled) || !date) return;
     refreshing=YES;
     NSDate *previous=renderDate;
     @try {
         if(!frame && (!lockedIfKnown() || [UIScreen mainScreen].brightness<=0.0 || [NSProcessInfo processInfo].thermalState>=NSProcessInfoThermalStateSerious)) return;
         id controller=getObject((id)objc_getClass("DesignerController"),sel_registerName("sharedInstance"));
+        if(!controller) controller=lastDesignerController;
+        if(!controller) return;
         id entries=getObject(controller,sel_registerName("updateEverySecondArray"));
-        if(![entries isKindOfClass:[NSArray class]]) return;
+        if(![entries isKindOfClass:[NSArray class]]) entries=@[];
         id root=getObject(controller,sel_registerName("designerView"));
         id home=getObject(controller,sel_registerName("designerViewSB"));
         renderDate=date;
         NSUInteger updated=0;
+        NSMutableSet *seen=[NSMutableSet set];
         for(id entry in [entries copy]) {
             if(![entry isKindOfClass:[NSDictionary class]]) continue;
             id view=entry[@"itemView"], element=entry[@"elementDict"];
             if(![element isKindOfClass:[NSDictionary class]] || ![element[@"type"] isEqual:@"UILabel"]) continue;
-            if(!belongsToLockView(view,root,home,frame)) continue;
+            if(!belongsToLockView(view,root,home,frame) && !(frame && [view isKindOfClass:[UILabel class]] && [view window] && lockedIfKnown() && !([home isKindOfClass:[UIView class]] && [view isDescendantOfView:home]))) continue;
             if([[element description] rangeOfString:@"seconds" options:NSCaseInsensitiveSearch].location==NSNotFound) continue;
             SEL method=[entry[@"isDataAttr"] isEqual:@"dataAttr"] ? sel_registerName("updateDataAttrEverySecond:withElementDict:") : sel_registerName("updateUILabelEverySecond:withElementDict:");
             if(!signature(object_getClass(controller),method,"v32@0:8@16@24")) continue;
             ((void(*)(id,SEL,id,id))objc_msgSend)(controller,method,view,element);
+            [seen addObject:view];
+            rememberLabel(controller,view,element,[entry[@"isDataAttr"] isEqual:@"dataAttr"]);
             ++updated;
+        }
+        if(frame) {
+            id creator=getObject(controller,sel_registerName("designerViewCreator"));
+            id animated=getObject(controller,sel_registerName("designerAnimatingView"));
+            for(UILabel *view in [[secondsLabels keyEnumerator] allObjects]) {
+                if([seen containsObject:view]) continue;
+                if([home isKindOfClass:[UIView class]] && (view==home || [view isDescendantOfView:home])) continue;
+                if([creator isKindOfClass:[UIView class]] && (view==creator || [view isDescendantOfView:creator])) continue;
+                BOOL inRoot=([root isKindOfClass:[UIView class]] && [view isDescendantOfView:root]) || ([animated isKindOfClass:[UIView class]] && [view isDescendantOfView:animated]);
+                if(!inRoot && (!view.window || !lockedIfKnown())) continue;
+                NSDictionary *item=[secondsLabels objectForKey:view];
+                id element=item[@"element"];
+                if(!element) continue;
+                SEL method=[item[@"attributed"] boolValue]?sel_registerName("updateDataAttrEverySecond:withElementDict:"):sel_registerName("updateUILabelEverySecond:withElementDict:");
+                if(!signature(object_getClass(controller),method,"v32@0:8@16@24")) continue;
+                ((void(*)(id,SEL,id,id))objc_msgSend)(controller,method,view,element);
+                ++updated;
+            }
         }
         if(updated) {
             NSUInteger n=frame?++frameCalls:++liveCalls;
@@ -96,18 +155,39 @@ static void refresh(NSDate *date, BOOL frame) {
 %group AODFrame
 %hook SBFLockScreenDateViewController
 - (void)_updateWithFrameSpecifier:(id)specifier {
-    %orig;
-    if(![NSThread isMainThread] || !specifier) return;
     id interval=getObject(specifier,sel_registerName("presentationInterval"));
-    if(![interval isKindOfClass:[NSDateInterval class]]) return;
-    NSDate *date=[(NSDateInterval *)interval startDate];
+    NSDate *date=[interval isKindOfClass:[NSDateInterval class]]?[(NSDateInterval *)interval startDate]:nil;
     NSTimeInterval offset=[date timeIntervalSinceNow];
-    if(date && offset>-60 && offset<610) refresh(date,YES);
+    if(![NSThread isMainThread] || !date || offset<=-60 || offset>=610) { %orig; return; }
+    if(++observedFrames<=8 || observedFrames%120==0) logLine([NSString stringWithFormat:@"AOD frame observed %@ interval=%.2f",date,[(NSDateInterval *)interval duration]]);
+    NSDate *previous=renderDate;
+    renderDate=date;
+    @try {
+        refresh(date,YES);
+        %orig;
+        refresh(date,YES);
+    } @finally { renderDate=previous; }
 }
 %end
 %end
 
 static void installHooks(void) {
+    if(!secondsHookInstalled) {
+        Class dates=objc_getClass("DesignerDates");
+        if(signature(object_getClass(dates),sel_registerName("seconds"),"@16@0:8")) {
+            %init(DesignerSecondsDate,DesignerDates=dates);
+            secondsHookInstalled=YES;
+            logLine(@"DesignerDates seconds hook installed");
+        }
+    }
+    if(!labelHooksInstalled) {
+        Class controller=objc_getClass("DesignerController");
+        if(signature(controller,sel_registerName("updateUILabelEverySecond:withElementDict:"),"v32@0:8@16@24") && signature(controller,sel_registerName("updateDataAttrEverySecond:withElementDict:"),"v32@0:8@16@24")) {
+            %init(DesignerLabels,DesignerController=controller);
+            labelHooksInstalled=YES;
+            logLine(@"Native seconds label hooks installed");
+        }
+    }
     if(!dateHookInstalled) {
         Class dates=objc_getClass("DesignerDates");
         if(signature(object_getClass(dates),sel_registerName("getDateStringWithFormat:"),"@24@0:8@16")) {
@@ -129,7 +209,7 @@ static void installHooks(void) {
     @autoreleasepool {
         NSDictionary *prefs=[NSDictionary dictionaryWithContentsOfFile:settingsPath];
         if(prefs[@"Enabled"] && ![prefs[@"Enabled"] boolValue]) return;
-        [@"DesignerSeconds 0.1.1 - AOD frame date integration\n" writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"DesignerSeconds 0.1.2 - native AOD seconds label rendering\n" writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         dispatch_async(dispatch_get_main_queue(), ^{
             installHooks();
             refreshTimer=[NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer){
@@ -138,7 +218,7 @@ static void installHooks(void) {
                 NSTimeInterval sec=floor([date timeIntervalSince1970]);
                 if(sec==lastSecond) return;
                 lastSecond=sec;
-                if(!dateHookInstalled || !frameHookInstalled) installHooks();
+                if(!dateHookInstalled || !secondsHookInstalled || !labelHooksInstalled || !frameHookInstalled) installHooks();
                 refresh(date,NO);
             }];
             refreshTimer.tolerance=0.025;
