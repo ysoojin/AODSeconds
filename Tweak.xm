@@ -482,10 +482,10 @@ static void inspectBudgetClasses(void) {
         NSDictionary *prefs=[NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Media/AODSeconds-settings.plist"];
         tweakEnabled=prefs[@"Enabled"] ? [prefs[@"Enabled"] boolValue] : YES;
         if(!tweakEnabled) return;
-        logger=os_log_create("com.aodseconds.experimental","timeline");
+        logger=os_log_create("com.aodseconds","timeline");
         guard=[NSObject new];
         path=@"/var/mobile/Media/AODSeconds-diagnostic.txt";
-        [@"AODSeconds 0.4.2 - scoped clock frame budget validation\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"AODSeconds 0.4.4 - scoped clock frame budget validation\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         mach_timebase_info(&tb);
         record(@"INJECTED");
         dispatch_async(dispatch_get_main_queue(), ^{ installClock(); inspectBudgetClasses(); });
