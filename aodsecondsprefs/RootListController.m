@@ -3,9 +3,9 @@
 #import <UIKit/UIKit.h>
 #import <spawn.h>
 #import <signal.h>
-@interface AODSecondsRootListController : PSListController
+@interface AODSecondsSettingsController : PSListController
 @end
-@implementation AODSecondsRootListController
+@implementation AODSecondsSettingsController
 - (NSArray *)specifiers {
     if (!_specifiers) _specifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
     return _specifiers;
