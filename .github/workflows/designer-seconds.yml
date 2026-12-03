@@ -48,7 +48,15 @@ jobs:
             dpkg-deb -c "$deb"
           done
 
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DesignerSeconds-RootHide
+          path: DesignerSeconds/packages/*_iphoneos-arm64e.deb
+          if-no-files-found: error
+
       - name: Publish DEB directly to GitHub Releases
+        continue-on-error: true
         working-directory: DesignerSeconds
         shell: bash
         env:
