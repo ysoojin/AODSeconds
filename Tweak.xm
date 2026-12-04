@@ -247,12 +247,113 @@ static BOOL markedSecondsTimeline(id timeline) {
 }
 %end
 %end
+// Interactive lock screen updates are separate from the AOD flipbook.
+// Keep the native frameDate path authoritative during AOD rendering.
+static NSHashTable *liveClockViews;
+static NSTimer *liveClockTimer;
+static __weak id liveClockController;
+static BOOL liveClockUpdating=NO;
+static NSTimeInterval lastLiveSecond=-1;
+static unsigned liveClockLogs=0;
+
+static BOOL visibleClockView(id obj) {
+    if(![obj isKindOfClass:[UIView class]]) return NO;
+    UIView *view=(UIView *)obj;
+    if(!view.window) return NO;
+    for(UIView *v=view;v;v=v.superview) {
+        if(v.hidden || v.alpha<0.01) return NO;
+    }
+    return YES;
+}
+static BOOL liveDisplayActive(void) {
+    if(![NSThread isMainThread] || !secondsAllowed() || frameDate || !liveClockController || !liveClockTimer) return NO;
+    Class cls=objc_getClass("SBBacklightController");
+    id controller=objectGetter((id)cls,"sharedInstanceIfExists");
+    if(!controller) controller=objectGetter((id)cls,"sharedInstance");
+    SEL sel=sel_registerName("screenIsOn");
+    if(controller && (matches(object_getClass(controller),sel,"B16@0:8") || matches(object_getClass(controller),sel,"c16@0:8"))) {
+        if(!((BOOL(*)(id,SEL))objc_msgSend)(controller,sel)) return NO;
+    }
+    return YES;
+}
+static void trackLiveClock(id view) {
+    if(![NSThread isMainThread] || ![view isKindOfClass:[UIView class]]) return;
+    if(!liveClockViews) liveClockViews=[NSHashTable weakObjectsHashTable];
+    [liveClockViews addObject:view];
+}
+static void tickLiveClock(void) {
+    if(liveClockUpdating || !liveDisplayActive()) return;
+    NSDate *now=NSDate.date;
+    NSTimeInterval second=floor(now.timeIntervalSince1970);
+    if(second==lastLiveSecond) return;
+    id controller=liveClockController;
+    id dateView=objectGetter(controller,"dateViewIfExists");
+    if(!visibleClockView(dateView)) return;
+    lastLiveSecond=second;
+    liveClockUpdating=YES;
+    @try {
+        SEL update=sel_registerName("updateTimeNow");
+        if(matches(object_getClass(controller),update,"v16@0:8")) ((void(*)(id,SEL))objc_msgSend)(controller,update);
+        NSUInteger updated=0;
+        for(id view in [liveClockViews allObjects]) {
+            if(!visibleClockView(view)) continue;
+            if(view!=dateView && ![(UIView *)view isDescendantOfView:(UIView *)dateView]) continue;
+            SEL redraw=sel_registerName("_updateTimeString");
+            if(matches(object_getClass(view),redraw,"v16@0:8")) {
+                ((void(*)(id,SEL))objc_msgSend)(view,redraw);
+                ++updated;
+            }
+        }
+        if(++liveClockLogs<=8 || liveClockLogs%120==0) record([NSString stringWithFormat:@"LIVE CLOCK date=%@ views=%lu",now,(unsigned long)updated]);
+    } @catch(NSException *e) {
+        static unsigned errors=0;
+        if(++errors<=4) record([NSString stringWithFormat:@"LIVE CLOCK exception %@",e.name]);
+    } @finally { liveClockUpdating=NO; }
+}
+static void stopLiveClock(void) {
+    [liveClockTimer invalidate];
+    liveClockTimer=nil;
+    liveClockController=nil;
+    lastLiveSecond=-1;
+}
+static void startLiveClock(id controller) {
+    if(![NSThread isMainThread] || frameDate || !secondsAllowed()) return;
+    if(liveClockController==controller && liveClockTimer) return;
+    stopLiveClock();
+    liveClockController=controller;
+    liveClockTimer=[NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer){
+        (void)timer;
+        if(!liveClockController) { stopLiveClock(); return; }
+        tickLiveClock();
+    }];
+    liveClockTimer.tolerance=0.02;
+    [[NSRunLoop mainRunLoop] addTimer:liveClockTimer forMode:NSRunLoopCommonModes];
+    record(@"LIVE CLOCK native timer started");
+}
+%group InteractiveClockLifecycle
+%hook SBFLockScreenDateViewController
+- (void)_startUpdateTimer {
+    startLiveClock(self);
+    %orig;
+}
+- (void)_stopUpdateTimer {
+    if([NSThread isMainThread] && liveClockController==self) stopLiveClock();
+    %orig;
+}
+%end
+%end
 %group ProminentClock
 %hook CSProminentTimeView
 - (id)_timeString {
     id original=%orig;
-    if (!tweakEnabled || ![NSThread isMainThread] || !frameDate) return original;
-    NSString *out=secondsString(original,frameDate);
+    if (!tweakEnabled || ![NSThread isMainThread]) return original;
+    NSDate *date=frameDate;
+    if(!date) {
+        trackLiveClock(self);
+        if(!liveDisplayActive()) return original;
+        date=NSDate.date;
+    }
+    NSString *out=secondsString(original,date);
     if (out && ![out isEqual:original] && (++stringLogs<=8 || stringLogs.load()%120==0)) record([NSString stringWithFormat:@"CLOCK STRING %@ -> %@",original,out]);
     return out;
 }
@@ -278,6 +379,10 @@ static void installClock(void) {
         %init(ClockController,SBFLockScreenDateViewController=c);
         record(@"CLOCK controller hook installed");
     } else record(@"CLOCK controller signature unavailable");
+    if(matches(c,sel_registerName("_startUpdateTimer"),"v16@0:8") && matches(c,sel_registerName("_stopUpdateTimer"),"v16@0:8") && matches(c,sel_registerName("updateTimeNow"),"v16@0:8")) {
+        %init(InteractiveClockLifecycle,SBFLockScreenDateViewController=c);
+        record(@"LIVE CLOCK lifecycle hooks installed");
+    } else record(@"LIVE CLOCK lifecycle signatures unavailable");
     Class p=objc_getClass("CSProminentTimeView");
     if(matches(p,@selector(_timeString),"@16@0:8")) {
         %init(ProminentClock,CSProminentTimeView=p);
@@ -483,7 +588,7 @@ static void inspectBudgetClasses(void) {
         logger=os_log_create("com.aodseconds","timeline");
         guard=[NSObject new];
         path=@"/var/mobile/Media/AODSeconds-diagnostic.txt";
-        [@"AODSeconds 0.4.6 - scoped clock frame budget validation\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"AODSeconds 0.4.7 - interactive lock screen and AOD seconds\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         mach_timebase_info(&tb);
         record(@"INJECTED");
         dispatch_async(dispatch_get_main_queue(), ^{ installClock(); inspectBudgetClasses(); });
