@@ -247,13 +247,134 @@ static BOOL markedSecondsTimeline(id timeline) {
 }
 %end
 %end
+// Only the interactive clock is driven by this timer. AOD uses the
+// original scheduled presentation dates and budget policy.
+static std::atomic<bool> interactiveClockMode{true};
+static NSHashTable<UIView *> *interactiveClockViews;
+static NSTimer *interactiveClockTimer;
+static BOOL interactiveTickInProgress=NO;
+static unsigned interactiveTicks=0;
+
+static BOOL interactiveVisible(UIView *view) {
+    if(!view.window) return NO;
+    for(UIView *v=view;v;v=v.superview) {
+        if(v.hidden || v.alpha<0.01) return NO;
+    }
+    return YES;
+}
+static BOOL interactiveScreenOn(void) {
+    Class cls=objc_getClass("SBBacklightController");
+    id backlight=objectGetter((id)cls,"sharedInstanceIfExists");
+    if(!backlight) backlight=objectGetter((id)cls,"sharedInstance");
+    SEL sel=sel_registerName("screenIsOn");
+    if(backlight && (matches(object_getClass(backlight),sel,"B16@0:8") || matches(object_getClass(backlight),sel,"c16@0:8")))
+        return ((BOOL(*)(id,SEL))objc_msgSend)(backlight,sel);
+    return YES;
+}
+static NSUInteger updateInteractiveLabels(UIView *view, NSDate *date) {
+    NSUInteger count=0;
+    if([view isKindOfClass:[UILabel class]]) {
+        UILabel *label=(UILabel *)view;
+        NSString *before=label.text;
+        NSString *after=secondsString(before,date);
+        if(after && ![after isEqualToString:before]) {
+            NSAttributedString *attr=label.attributedText;
+            if(attr.length && [attr.string isEqualToString:before]) {
+                NSMutableAttributedString *copy=[attr mutableCopy];
+                if([before componentsSeparatedByString:@":"].count==3) {
+                    NSRange last=[before rangeOfString:@":" options:NSBackwardsSearch];
+                    [copy replaceCharactersInRange:NSMakeRange(last.location,before.length-last.location) withString:[after substringFromIndex:last.location]];
+                } else {
+                    NSDictionary *style=[attr attributesAtIndex:attr.length-1 effectiveRange:NULL];
+                    [copy appendAttributedString:[[NSAttributedString alloc] initWithString:[after substringFromIndex:before.length] attributes:style]];
+                }
+                label.attributedText=copy;
+            } else label.text=after;
+            ++count;
+        }
+    }
+    for(UIView *child in view.subviews) count+=updateInteractiveLabels(child,date);
+    return count;
+}
+static void stopInteractiveClock(void) {
+    [interactiveClockTimer invalidate];
+    interactiveClockTimer=nil;
+}
+static void tickInteractiveClock(void) {
+    if(![NSThread isMainThread] || interactiveTickInProgress || frameDate || !interactiveClockMode.load() || !secondsAllowed()) return;
+    if(!interactiveScreenOn()) return;
+    NSArray<UIView *> *views=[interactiveClockViews allObjects];
+    BOOL hasWindow=NO;
+    NSUInteger updated=0, labels=0;
+    NSDate *now=NSDate.date;
+    interactiveTickInProgress=YES;
+    @try {
+        for(UIView *view in views) {
+            if(view.window) hasWindow=YES;
+            if(!interactiveVisible(view)) continue;
+            SEL setDate=sel_registerName("setDate:");
+            if(matches(object_getClass(view),setDate,"v24@0:8@16"))
+                ((void(*)(id,SEL,id))objc_msgSend)(view,setDate,now);
+            SEL redraw=sel_registerName("_updateTimeString");
+            if(matches(object_getClass(view),redraw,"v16@0:8"))
+                ((void(*)(id,SEL))objc_msgSend)(view,redraw);
+            // Fallback for views that keep a cached time string.
+            labels+=updateInteractiveLabels(view,now);
+            ++updated;
+        }
+        if(updated && (++interactiveTicks<=10 || interactiveTicks%120==0))
+            record([NSString stringWithFormat:@"LIVE CLOCK tick %@ views=%lu labelFallback=%lu",now,(unsigned long)updated,(unsigned long)labels]);
+    } @catch(NSException *e) {
+        static unsigned errors=0;
+        if(++errors<=4) record([NSString stringWithFormat:@"LIVE CLOCK exception %@",e.name]);
+    } @finally { interactiveTickInProgress=NO; }
+    if(!hasWindow) stopInteractiveClock();
+}
+static void ensureInteractiveClock(void) {
+    if(![NSThread isMainThread] || interactiveClockTimer || !interactiveClockMode.load() || !secondsAllowed()) return;
+    BOOL attached=NO;
+    for(UIView *v in [interactiveClockViews allObjects]) if(v.window) { attached=YES; break; }
+    if(!attached) return;
+    NSTimeInterval next=floor(NSDate.date.timeIntervalSince1970)+1.0;
+    interactiveClockTimer=[[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSince1970:next] interval:1.0 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        tickInteractiveClock();
+    }];
+    interactiveClockTimer.tolerance=0.02;
+    [[NSRunLoop mainRunLoop] addTimer:interactiveClockTimer forMode:NSRunLoopCommonModes];
+    record(@"LIVE CLOCK timer started");
+}
+static void trackInteractiveClock(id obj) {
+    if(![NSThread isMainThread] || ![obj isKindOfClass:[UIView class]] || frameDate) return;
+    if(!interactiveClockViews) interactiveClockViews=[NSHashTable weakObjectsHashTable];
+    [interactiveClockViews addObject:(UIView *)obj];
+    ensureInteractiveClock();
+}
+static void setInteractiveClockMode(BOOL live) {
+    interactiveClockMode.store(live);
+    void (^apply)(void)=^{
+        if(interactiveClockMode.load()) { ensureInteractiveClock(); tickInteractiveClock(); }
+        else stopInteractiveClock();
+    };
+    if([NSThread isMainThread]) apply();
+    else dispatch_async(dispatch_get_main_queue(),apply);
+}
 %group ProminentClock
 %hook CSProminentTimeView
+- (void)didMoveToWindow {
+    %orig;
+    trackInteractiveClock(self);
+    if([NSThread isMainThread] && !frameDate) {
+        BOOL attached=NO;
+        for(UIView *v in [interactiveClockViews allObjects]) if(v.window) { attached=YES; break; }
+        if(!attached) stopInteractiveClock();
+    }
+}
 - (id)_timeString {
     id original=%orig;
     if (!tweakEnabled || ![NSThread isMainThread]) return original;
     // AOD snapshots must use their scheduled presentation date.
-    // Interactive lock screen uses the native clock update callbacks.
+    if(!frameDate) trackInteractiveClock(self);
     NSDate *date=frameDate ?: NSDate.date;
     NSString *out=secondsString(original,date);
     if (out && ![out isEqual:original] && (++stringLogs<=8 || stringLogs.load()%120==0)) record([NSString stringWithFormat:@"CLOCK STRING %@ -> %@",original,out]);
@@ -348,12 +469,14 @@ static __attribute__((unused)) NSArray *experiment(NSArray *items, id interval) 
 %group Engine
 %hook BLSHAlwaysOnPresentationEngine
 - (void)startFlipbookAndEnsureCurrent {
+    setInteractiveClockMode(NO);
     record(@"ENGINE startFlipbookAndEnsureCurrent");
     %orig;
 }
 - (void)startLiveUpdates {
     record(@"ENGINE startLiveUpdates");
     %orig;
+    setInteractiveClockMode(YES);
 }
 %end
 %end
@@ -486,7 +609,7 @@ static void inspectBudgetClasses(void) {
         logger=os_log_create("com.aodseconds","timeline");
         guard=[NSObject new];
         path=@"/var/mobile/Media/AODSeconds-diagnostic.txt";
-        [@"AODSeconds 0.4.8 - native lock screen and AOD seconds\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"AODSeconds 0.4.9 - interactive clock refresh and native AOD seconds\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         mach_timebase_info(&tb);
         record(@"INJECTED");
         dispatch_async(dispatch_get_main_queue(), ^{ installClock(); inspectBudgetClasses(); });
