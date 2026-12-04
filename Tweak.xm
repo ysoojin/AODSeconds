@@ -254,6 +254,17 @@ static NSHashTable<UIView *> *interactiveClockViews;
 static NSTimer *interactiveClockTimer;
 static BOOL interactiveTickInProgress=NO;
 static unsigned interactiveTicks=0;
+static unsigned liveDiagnosticCount=0;
+static void liveDiagnostic(NSString *message) {
+    if(++liveDiagnosticCount>160) return;
+    NSString *file=@"/var/mobile/Media/AODSeconds-live.txt";
+    NSString *line=[NSString stringWithFormat:@"%@ %@\n",NSDate.date,message];
+    @try {
+        NSFileHandle *handle=[NSFileHandle fileHandleForWritingAtPath:file];
+        if(handle) { [handle seekToEndOfFile]; [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [handle closeFile]; }
+        else [line writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    } @catch(NSException *e) {}
+}
 
 static BOOL interactiveVisible(UIView *view) {
     if(!view.window) return NO;
@@ -269,7 +280,7 @@ static BOOL interactiveScreenOn(void) {
     SEL sel=sel_registerName("screenIsOn");
     if(backlight && (matches(object_getClass(backlight),sel,"B16@0:8") || matches(object_getClass(backlight),sel,"c16@0:8")))
         return ((BOOL(*)(id,SEL))objc_msgSend)(backlight,sel);
-    return YES;
+    return interactiveClockMode.load();
 }
 static NSUInteger updateInteractiveLabels(UIView *view, NSDate *date) {
     NSUInteger count=0;
@@ -301,8 +312,8 @@ static void stopInteractiveClock(void) {
     interactiveClockTimer=nil;
 }
 static void tickInteractiveClock(void) {
-    if(![NSThread isMainThread] || interactiveTickInProgress || frameDate || !interactiveClockMode.load() || !secondsAllowed()) return;
-    if(!interactiveScreenOn()) return;
+    if(![NSThread isMainThread] || interactiveTickInProgress || frameDate || !secondsAllowed()) return;
+    if(!interactiveScreenOn()) { static unsigned skipped=0; if(++skipped<=5) liveDiagnostic(@"Tick skipped: backlight not interactive"); return; }
     NSArray<UIView *> *views=[interactiveClockViews allObjects];
     BOOL hasWindow=NO;
     NSUInteger updated=0, labels=0;
@@ -319,19 +330,24 @@ static void tickInteractiveClock(void) {
             if(matches(object_getClass(view),redraw,"v16@0:8"))
                 ((void(*)(id,SEL))objc_msgSend)(view,redraw);
             // Fallback for views that keep a cached time string.
+            id actualLabel=objectGetter(view,"textLabel");
+            if(!actualLabel) actualLabel=objectGetter(view,"_timeLabel");
+            if([actualLabel isKindOfClass:[UIView class]] && actualLabel!=view)
+                labels+=updateInteractiveLabels((UIView *)actualLabel,now);
             labels+=updateInteractiveLabels(view,now);
+            [view setNeedsLayout];
             ++updated;
         }
-        if(updated && (++interactiveTicks<=10 || interactiveTicks%120==0))
-            record([NSString stringWithFormat:@"LIVE CLOCK tick %@ views=%lu labelFallback=%lu",now,(unsigned long)updated,(unsigned long)labels]);
+        if(++interactiveTicks<=16 || interactiveTicks%120==0)
+            liveDiagnostic([NSString stringWithFormat:@"Tick date=%@ tracked=%lu visible=%lu changed=%lu",now,(unsigned long)views.count,(unsigned long)updated,(unsigned long)labels]);
     } @catch(NSException *e) {
         static unsigned errors=0;
-        if(++errors<=4) record([NSString stringWithFormat:@"LIVE CLOCK exception %@",e.name]);
+        if(++errors<=4) liveDiagnostic([NSString stringWithFormat:@"Exception %@",e.name]);
     } @finally { interactiveTickInProgress=NO; }
     if(!hasWindow) stopInteractiveClock();
 }
 static void ensureInteractiveClock(void) {
-    if(![NSThread isMainThread] || interactiveClockTimer || !interactiveClockMode.load() || !secondsAllowed()) return;
+    if(![NSThread isMainThread] || interactiveClockTimer || !secondsAllowed()) return;
     BOOL attached=NO;
     for(UIView *v in [interactiveClockViews allObjects]) if(v.window) { attached=YES; break; }
     if(!attached) return;
@@ -342,23 +358,45 @@ static void ensureInteractiveClock(void) {
     }];
     interactiveClockTimer.tolerance=0.02;
     [[NSRunLoop mainRunLoop] addTimer:interactiveClockTimer forMode:NSRunLoopCommonModes];
-    record(@"LIVE CLOCK timer started");
+    liveDiagnostic(@"Interactive timer started");
 }
 static void trackInteractiveClock(id obj) {
     if(![NSThread isMainThread] || ![obj isKindOfClass:[UIView class]] || frameDate) return;
     if(!interactiveClockViews) interactiveClockViews=[NSHashTable weakObjectsHashTable];
+    if(![interactiveClockViews containsObject:obj]) liveDiagnostic([NSString stringWithFormat:@"Track %@ window=%d",NSStringFromClass([obj class]),[(UIView *)obj window]!=nil]);
     [interactiveClockViews addObject:(UIView *)obj];
     ensureInteractiveClock();
 }
 static void setInteractiveClockMode(BOOL live) {
     interactiveClockMode.store(live);
     void (^apply)(void)=^{
-        if(interactiveClockMode.load()) { ensureInteractiveClock(); tickInteractiveClock(); }
-        else stopInteractiveClock();
+        // The flipbook can be prepared while the screen is still lit.
+        // Keep the lightweight timer attached, but prohibit UI writes unless
+        // the real backlight is on (or the engine mode is live as a fallback).
+        ensureInteractiveClock();
+        if(interactiveClockMode.load()) tickInteractiveClock();
     };
     if([NSThread isMainThread]) apply();
     else dispatch_async(dispatch_get_main_queue(),apply);
 }
+static void discoverInteractiveClocks(UIView *view, unsigned depth) {
+    if(!view || depth>16) return;
+    Class clock=objc_getClass("CSProminentTimeView");
+    if(clock && [view isKindOfClass:clock]) { trackInteractiveClock(view); return; }
+    for(UIView *child in view.subviews) discoverInteractiveClocks(child,depth+1);
+}
+%group InteractiveDisplay
+%hook CSProminentDisplayViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    if([NSThread isMainThread] && !frameDate) {
+        liveDiagnostic(@"Prominent display appeared");
+        discoverInteractiveClocks([(UIViewController *)self view],0);
+        ensureInteractiveClock();
+    }
+}
+%end
+%end
 %group ProminentClock
 %hook CSProminentTimeView
 - (void)didMoveToWindow {
@@ -402,6 +440,11 @@ static void installClock(void) {
         %init(ClockController,SBFLockScreenDateViewController=c);
         record(@"CLOCK controller hook installed");
     } else record(@"CLOCK controller signature unavailable");
+    Class display=objc_getClass("CSProminentDisplayViewController");
+    if(matches(display,@selector(viewDidAppear:),"v20@0:8B16") || matches(display,@selector(viewDidAppear:),"v20@0:8c16")) {
+        %init(InteractiveDisplay,CSProminentDisplayViewController=display);
+        liveDiagnostic(@"Prominent display lifecycle hook installed");
+    }
     Class p=objc_getClass("CSProminentTimeView");
     if(matches(p,@selector(_timeString),"@16@0:8")) {
         %init(ProminentClock,CSProminentTimeView=p);
@@ -609,7 +652,8 @@ static void inspectBudgetClasses(void) {
         logger=os_log_create("com.aodseconds","timeline");
         guard=[NSObject new];
         path=@"/var/mobile/Media/AODSeconds-diagnostic.txt";
-        [@"AODSeconds 0.4.9 - interactive clock refresh and native AOD seconds\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"AODSeconds 0.4.10 - backlight-gated interactive clock and native AOD seconds\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"AODSeconds 0.4.10 live clock diagnostics\n" writeToFile:@"/var/mobile/Media/AODSeconds-live.txt" atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         mach_timebase_info(&tb);
         record(@"INJECTED");
         dispatch_async(dispatch_get_main_queue(), ^{ installClock(); inspectBudgetClasses(); });
