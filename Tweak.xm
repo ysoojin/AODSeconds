@@ -3,31 +3,15 @@
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <os/log.h>
 #include <atomic>
 #include <string.h>
 #include <math.h>
-static NSString *path;
 static NSObject *guard;
-static os_log_t logger;
-static std::atomic<unsigned> events{0};
 static std::atomic<unsigned> frameLogs{0};
 static std::atomic<unsigned> stringLogs{0};
 static std::atomic<unsigned> intervalLogs{0};
 static std::atomic<unsigned> labelLogs{0};
-static void record(NSString *s) {
-    if (++events > 3600) return;
-    os_log(logger,"%{public}@",s);
-    @synchronized(guard) {
-        NSFileHandle *h=[NSFileHandle fileHandleForWritingAtPath:path];
-        if (!h) return;
-        @try {
-            [h seekToEndOfFile];
-            [h writeData:[[NSString stringWithFormat:@"%@ %@\n",NSDate.date,s] dataUsingEncoding:NSUTF8StringEncoding]];
-        } @catch(NSException *e) { os_log_error(logger,"write failed"); }
-        [h closeFile];
-    }
-}
+static inline void record(NSString *s) { (void)s; }
 static BOOL matches(Class cls, SEL sel, const char *encoding) {
     Method m=cls ? class_getInstanceMethod(cls,sel) : NULL;
     return m && strcmp(method_getTypeEncoding(m),encoding)==0;
@@ -254,17 +238,8 @@ static NSHashTable<UIView *> *interactiveClockViews;
 static NSTimer *interactiveClockTimer;
 static BOOL interactiveTickInProgress=NO;
 static unsigned interactiveTicks=0;
-static unsigned liveDiagnosticCount=0;
-static void liveDiagnostic(NSString *message) {
-    if(++liveDiagnosticCount>160) return;
-    NSString *file=@"/var/mobile/Media/AODSeconds-live.txt";
-    NSString *line=[NSString stringWithFormat:@"%@ %@\n",NSDate.date,message];
-    @try {
-        NSFileHandle *handle=[NSFileHandle fileHandleForWritingAtPath:file];
-        if(handle) { [handle seekToEndOfFile]; [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [handle closeFile]; }
-        else [line writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-    } @catch(NSException *e) {}
-}
+// Production builds do not emit diagnostic logs.
+static inline void liveDiagnostic(NSString *message) { (void)message; }
 
 static BOOL interactiveVisible(UIView *view) {
     // Clock presentation uses internal hidden/alpha transitions and replicas.
@@ -658,11 +633,9 @@ static void inspectBudgetClasses(void) {
 %ctor {
     @autoreleasepool {
         tweakEnabled=YES;
-        logger=os_log_create("com.aodseconds","timeline");
         guard=[NSObject new];
-        path=@"/var/mobile/Media/AODSeconds-diagnostic.txt";
-        [@"AODSeconds 0.4.11 - attached lock screen clock refresh and native AOD seconds\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-        [@"AODSeconds 0.4.11 live clock diagnostics\n" writeToFile:@"/var/mobile/Media/AODSeconds-live.txt" atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+
+
         mach_timebase_info(&tb);
         record(@"INJECTED");
         dispatch_async(dispatch_get_main_queue(), ^{ installClock(); inspectBudgetClasses(); });
