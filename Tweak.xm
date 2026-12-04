@@ -267,11 +267,18 @@ static void liveDiagnostic(NSString *message) {
 }
 
 static BOOL interactiveVisible(UIView *view) {
-    if(!view.window) return NO;
-    for(UIView *v=view;v;v=v.superview) {
-        if(v.hidden || v.alpha<0.01) return NO;
+    // Clock presentation uses internal hidden/alpha transitions and replicas.
+    // Do not treat these as a reason to skip updating an attached clock.
+    return view.window != nil;
+}
+static void describeClockHierarchy(UIView *view) {
+    static unsigned samples=0;
+    if(++samples>4) return;
+    NSMutableArray *parts=[NSMutableArray array];
+    for(UIView *v=view;v && parts.count<12;v=v.superview) {
+        [parts addObject:[NSString stringWithFormat:@"%@ hidden=%d alpha=%.3f",NSStringFromClass([v class]),v.hidden,v.alpha]];
     }
-    return YES;
+    liveDiagnostic([NSString stringWithFormat:@"Clock hierarchy %@",[parts componentsJoinedByString:@" > "]]);
 }
 static BOOL interactiveScreenOn(void) {
     Class cls=objc_getClass("SBBacklightController");
@@ -323,6 +330,7 @@ static void tickInteractiveClock(void) {
         for(UIView *view in views) {
             if(view.window) hasWindow=YES;
             if(!interactiveVisible(view)) continue;
+            describeClockHierarchy(view);
             SEL setDate=sel_registerName("setDate:");
             if(matches(object_getClass(view),setDate,"v24@0:8@16"))
                 ((void(*)(id,SEL,id))objc_msgSend)(view,setDate,now);
@@ -332,6 +340,7 @@ static void tickInteractiveClock(void) {
             // Fallback for views that keep a cached time string.
             id actualLabel=objectGetter(view,"textLabel");
             if(!actualLabel) actualLabel=objectGetter(view,"_timeLabel");
+            if(interactiveTicks<4) liveDiagnostic([NSString stringWithFormat:@"Native refresh setDate=%d redraw=%d label=%@",matches(object_getClass(view),setDate,"v24@0:8@16"),matches(object_getClass(view),redraw,"v16@0:8"),NSStringFromClass([actualLabel class])]);
             if([actualLabel isKindOfClass:[UIView class]] && actualLabel!=view)
                 labels+=updateInteractiveLabels((UIView *)actualLabel,now);
             labels+=updateInteractiveLabels(view,now);
@@ -652,8 +661,8 @@ static void inspectBudgetClasses(void) {
         logger=os_log_create("com.aodseconds","timeline");
         guard=[NSObject new];
         path=@"/var/mobile/Media/AODSeconds-diagnostic.txt";
-        [@"AODSeconds 0.4.10 - backlight-gated interactive clock and native AOD seconds\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-        [@"AODSeconds 0.4.10 live clock diagnostics\n" writeToFile:@"/var/mobile/Media/AODSeconds-live.txt" atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"AODSeconds 0.4.11 - attached lock screen clock refresh and native AOD seconds\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        [@"AODSeconds 0.4.11 live clock diagnostics\n" writeToFile:@"/var/mobile/Media/AODSeconds-live.txt" atomically:YES encoding:NSUTF8StringEncoding error:NULL];
         mach_timebase_info(&tb);
         record(@"INJECTED");
         dispatch_async(dispatch_get_main_queue(), ^{ installClock(); inspectBudgetClasses(); });
