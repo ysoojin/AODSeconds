@@ -4,12 +4,17 @@
 #import <objc/message.h>
 #import <string.h>
 #import <math.h>
+#import <mach-o/dyld.h>
 
 static NSTimer *refreshTimer;
 static NSDate *renderDate;
 static NSTimeInterval lastSecond=-1;
 static BOOL refreshing=NO, dateHookInstalled=NO, frameHookInstalled=NO;
 static BOOL secondsHookInstalled=NO, labelHooksInstalled=NO;
+static BOOL flipbookActive=NO, ownScheduler=NO;
+static NSTimeInterval lastFrameSecond=-1;
+static NSDateFormatter *frameFormatter;
+static __weak UIViewController *activeCover;
 static NSMapTable *secondsLabels;
 static __weak id lastDesignerController;
 static NSString *const settingsPath=@"/var/mobile/Media/DesignerSeconds-settings.plist";
@@ -75,7 +80,7 @@ static void refresh(NSDate *date, BOOL frame) {
     refreshing=YES;
     NSDate *previous=renderDate;
     @try {
-        if(!frame && (!lockedIfKnown() || [UIScreen mainScreen].brightness<=0.0 || [NSProcessInfo processInfo].thermalState>=NSProcessInfoThermalStateSerious)) return;
+        if(!frame && (flipbookActive || !lockedIfKnown() || [UIScreen mainScreen].brightness<=0.0 || [NSProcessInfo processInfo].thermalState>=NSProcessInfoThermalStateSerious)) return;
         id controller=getObject((id)objc_getClass("DesignerController"),sel_registerName("sharedInstance"));
         if(!controller) controller=lastDesignerController;
         if(!controller) return;
@@ -88,16 +93,16 @@ static void refresh(NSDate *date, BOOL frame) {
         for(id entry in [entries copy]) {
             if(![entry isKindOfClass:[NSDictionary class]]) continue;
             id view=entry[@"itemView"], element=entry[@"elementDict"];
-            if(![element isKindOfClass:[NSDictionary class]] || ![element[@"type"] isEqual:@"UILabel"]) continue;
+            if(![element isKindOfClass:[NSDictionary class]] || ![view isKindOfClass:[UILabel class]]) continue;
             if(!belongsToLockView(view,root,home,frame) && !(frame && [view isKindOfClass:[UILabel class]] && [view window] && lockedIfKnown() && !([home isKindOfClass:[UIView class]] && [view isDescendantOfView:home]))) continue;
-            if([[element description] rangeOfString:@"seconds" options:NSCaseInsensitiveSearch].location==NSNotFound) continue;
+            if(!hasSeconds(element)) continue;
             SEL method=[entry[@"isDataAttr"] isEqual:@"dataAttr"] ? sel_registerName("updateDataAttrEverySecond:withElementDict:") : sel_registerName("updateUILabelEverySecond:withElementDict:");
             if(!signature(object_getClass(controller),method,"v32@0:8@16@24")) continue;
             ((void(*)(id,SEL,id,id))objc_msgSend)(controller,method,view,element);
             [seen addObject:view];
             rememberLabel(controller,view,element,[entry[@"isDataAttr"] isEqual:@"dataAttr"]);
         }
-        if(frame) {
+        if(frame || !flipbookActive) {
             id creator=getObject(controller,sel_registerName("designerViewCreator"));
             id animated=getObject(controller,sel_registerName("designerAnimatingView"));
             for(UILabel *view in [[secondsLabels keyEnumerator] allObjects]) {
@@ -105,7 +110,8 @@ static void refresh(NSDate *date, BOOL frame) {
                 if([home isKindOfClass:[UIView class]] && (view==home || [view isDescendantOfView:home])) continue;
                 if([creator isKindOfClass:[UIView class]] && (view==creator || [view isDescendantOfView:creator])) continue;
                 BOOL inRoot=([root isKindOfClass:[UIView class]] && [view isDescendantOfView:root]) || ([animated isKindOfClass:[UIView class]] && [view isDescendantOfView:animated]);
-                if(!inRoot && (!view.window || !lockedIfKnown())) continue;
+                if(!inRoot && (!view.window || !lockedIfKnown() || !activeCover.isViewLoaded || ![view isDescendantOfView:activeCover.view])) continue;
+                if(!frame && !belongsToLockView(view,inRoot?nil:activeCover.view,home,NO)) continue;
                 NSDictionary *item=[secondsLabels objectForKey:view];
                 id element=item[@"element"];
                 if(!element) continue;
@@ -123,29 +129,151 @@ static void refresh(NSDate *date, BOOL frame) {
 %hook DesignerDates
 + (id)getDateStringWithFormat:(id)format {
     if(![NSThread isMainThread] || !renderDate || ![format isKindOfClass:[NSString class]]) return %orig;
-    NSDateFormatter *formatter=[NSDateFormatter new];
-    formatter.dateFormat=format;
-    formatter.locale=[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
-    NSString *value=[formatter stringFromDate:renderDate];
+    if(!frameFormatter){frameFormatter=[NSDateFormatter new];frameFormatter.locale=[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];}
+    if(![frameFormatter.dateFormat isEqualToString:format])frameFormatter.dateFormat=format;
+    NSString *value=[frameFormatter stringFromDate:renderDate];
     return value ?: %orig;
 }
 %end
 %end
 
-%group AODFrame
+// Independent scheduling; no stock clock text or font hooks.
+static thread_local unsigned timelineDepth=0;
+static char designerTimelineTag, designerDateTag;
+static BOOL otherSchedulerLoaded(void){
+    for(uint32_t i=0;i<_dyld_image_count();i++){
+        const char *p=_dyld_get_image_name(i);
+        if(p && strstr(p,"/AODSeconds.dylib"))return YES;
+    }
+    return NO;
+}
+static BOOL wantsFrames(void){
+    return ownScheduler && objc_getClass("DesignerController") && objc_getClass("DesignerDates") && [NSProcessInfo processInfo].thermalState<NSProcessInfoThermalStateSerious;
+}
+%group DesignerFrequency
+%hook BLSAlwaysOnFrequencyPerMinuteTimeline
+- (id)initWithPerMinuteUpdateFrequency:(long long)frequency identifier:(id)identifier configure:(id)configure {
+    BOOL change=timelineDepth && (frequency==1 || frequency==4) && wantsFrames();
+    id result=%orig(change?60:frequency,identifier,configure);
+    if(change && result)objc_setAssociatedObject(result,&designerTimelineTag,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return result;
+}
+- (long long)requestedFidelityForStartEntryInDateInterval:(id)interval withPreviousEntry:(id)previous {
+    long long result=%orig;
+    if(result==1 && [objc_getAssociatedObject(self,&designerTimelineTag) boolValue] && wantsFrames())return 2;
+    return result;
+}
+%end
+%end
+%group DesignerTimeline
 %hook SBFLockScreenDateViewController
+- (id)_timelinesForDateInterval:(id)interval {
+    ++timelineDepth;
+    id result=nil;
+    @try { result=%orig; } @finally { --timelineDepth; }
+    if(wantsFrames() && [result isKindOfClass:[NSArray class]] && [result count]==1){
+        id t=[result firstObject];
+        if(object_getClass(t)==objc_getClass("BLSAlwaysOnFrequencyPerMinuteTimeline")){
+            Ivar iv=class_getInstanceVariable(object_getClass(t),"_frequencyPerMinute");
+            if(iv && strcmp(ivar_getTypeEncoding(iv),"q")==0){
+                ptrdiff_t off=ivar_getOffset(iv);
+                if(off>=0 && (size_t)off+sizeof(long long)<=class_getInstanceSize(object_getClass(t))){
+                    unsigned char *bytes=(unsigned char *)(__bridge void *)t;
+                    long long old=0;memcpy(&old,bytes+off,sizeof(old));
+                    if(old==1 || old==4){long long n=60;memcpy(bytes+off,&n,sizeof(n));old=n;}
+                    if(old==60)objc_setAssociatedObject(t,&designerTimelineTag,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+            }
+        }
+    }
+    return result;
+}
+%end
+%end
+static long long fidelityOf(id value,SEL sel){
+    if(!value || !signature(object_getClass(value),sel,"q16@0:8"))return -1;
+    return ((long long(*)(id,SEL))objc_msgSend)(value,sel);
+}
+%group DesignerFrameFidelity
+%hook BLSAlwaysOnFrameSpecifier
+- (void)setGrantedFidelity:(long long)fidelity {
+    id interval=getObject(self,sel_registerName("presentationInterval"));
+    if(wantsFrames() && fidelity==1 && fidelityOf(self,sel_registerName("requestedFidelity"))==2 && [interval isKindOfClass:[NSDateInterval class]] && [(NSDateInterval *)interval duration]>0 && [(NSDateInterval *)interval duration]<=1.01){
+        %orig(2);return;
+    }
+    %orig;
+}
+%end
+%end
+%group DesignerDatesModel
+%hook BLSHEnvironmentDatesModel
+- (void)registerSpecifiers:(id)specifiers forDateInterval:(id)interval {
+    if(wantsFrames() && [specifiers isKindOfClass:[NSArray class]] && [specifiers count]>=30 && [interval isKindOfClass:[NSDateInterval class]]){
+        NSDate *previous=nil;NSUInteger consecutive=0;
+        for(id entry in specifiers){
+            id date=getObject(entry,sel_registerName("date"));
+            if([date isKindOfClass:[NSDate class]]){
+                if(previous && fabs([date timeIntervalSinceDate:previous]-1.0)<0.02)++consecutive;
+                previous=date;
+            }
+        }
+        if(consecutive>=20 && consecutive>=[specifiers count]/2){
+            for(id entry in specifiers)if(fidelityOf(entry,sel_registerName("fidelity"))==2)objc_setAssociatedObject(entry,&designerDateTag,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    %orig;
+}
+%end
+%end
+%group DesignerBudget
+%hook BLSHInactiveBudgetPolicy
+- (id)validateAndChargeFutureSpecifier:(id)specifier nextSpecifier:(id)next forEnvironment:(id)environment {
+    if(wantsFrames() && [objc_getAssociatedObject(specifier,&designerDateTag) boolValue] && fidelityOf(specifier,sel_registerName("fidelity"))==2 && [NSStringFromClass([environment class]) isEqualToString:@"BLSHBacklightFBSceneHostEnvironment"])return specifier;
+    return %orig;
+}
+%end
+%end
+%group DesignerEngine
+%hook BLSHAlwaysOnPresentationEngine
+- (void)startFlipbookAndEnsureCurrent {
+    flipbookActive=YES;lastFrameSecond=-1;
+    %orig;
+}
+- (void)startLiveUpdates {
+    %orig;
+    flipbookActive=NO;lastFrameSecond=-1;
+}
+%end
+%end
+%group AODFrame
+%hook CSCoverSheetViewControllerBase
 - (void)_updateWithFrameSpecifier:(id)specifier {
     id interval=getObject(specifier,sel_registerName("presentationInterval"));
     NSDate *date=[interval isKindOfClass:[NSDateInterval class]]?[(NSDateInterval *)interval startDate]:nil;
     NSTimeInterval offset=[date timeIntervalSinceNow];
-    if(![NSThread isMainThread] || !date || offset<=-60 || offset>=610) { %orig; return; }
-    NSDate *previous=renderDate;
-    renderDate=date;
+    if(![NSThread isMainThread] || !date || offset<=-60 || offset>=610){%orig;return;}
+    activeCover=(UIViewController *)self;
+    NSDate *previous=renderDate;renderDate=date;
     @try {
-        refresh(date,YES);
         %orig;
-        refresh(date,YES);
-    } @finally { renderDate=previous; }
+        NSTimeInterval sec=floor(date.timeIntervalSince1970);
+        if(sec!=lastFrameSecond){
+            lastFrameSecond=sec;
+            @autoreleasepool { refresh(date,YES); }
+        }
+    } @finally {renderDate=previous;}
+}
+%end
+%end
+%group DesignerCover
+%hook CSCoverSheetViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    activeCover=(UIViewController *)self;lastFrameSecond=-1;
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    if(activeCover==(UIViewController *)self)activeCover=nil;
+    %orig;
 }
 %end
 %end
@@ -173,11 +301,43 @@ static void installHooks(void) {
         }
     }
     if(!frameHookInstalled) {
-        Class clock=objc_getClass("SBFLockScreenDateViewController");
+        Class clock=objc_getClass("CSCoverSheetViewControllerBase");
         if(signature(clock,sel_registerName("_updateWithFrameSpecifier:"),"v24@0:8@16")) {
-            %init(AODFrame,SBFLockScreenDateViewController=clock);
+            %init(AODFrame,CSCoverSheetViewControllerBase=clock);
             frameHookInstalled=YES;
         }
+    }
+}
+static void installScheduler(void){
+    ownScheduler=!otherSchedulerLoaded();
+    Class engine=objc_getClass("BLSHAlwaysOnPresentationEngine");
+    if(signature(engine,sel_registerName("startFlipbookAndEnsureCurrent"),"v16@0:8") && signature(engine,sel_registerName("startLiveUpdates"),"v16@0:8")){
+        %init(DesignerEngine,BLSHAlwaysOnPresentationEngine=engine);
+    }
+    Class cover=objc_getClass("CSCoverSheetViewController");
+    if(signature(cover,@selector(viewDidAppear:),"v20@0:8B16") && signature(cover,@selector(viewDidDisappear:),"v20@0:8B16")){
+        %init(DesignerCover,CSCoverSheetViewController=cover);
+    }
+    if(!ownScheduler)return;
+    Class t=objc_getClass("BLSAlwaysOnFrequencyPerMinuteTimeline");
+    Class c=objc_getClass("SBFLockScreenDateViewController");
+    if(signature(t,sel_registerName("initWithPerMinuteUpdateFrequency:identifier:configure:"),"@40@0:8q16@24@?32") && signature(t,sel_registerName("requestedFidelityForStartEntryInDateInterval:withPreviousEntry:"),"q32@0:8@16@24")){
+        %init(DesignerFrequency,BLSAlwaysOnFrequencyPerMinuteTimeline=t);
+    }
+    if(signature(c,sel_registerName("_timelinesForDateInterval:"),"@24@0:8@16")){
+        %init(DesignerTimeline,SBFLockScreenDateViewController=c);
+    }
+    Class frame=objc_getClass("BLSAlwaysOnFrameSpecifier");
+    if(signature(frame,sel_registerName("setGrantedFidelity:"),"v24@0:8q16")){
+        %init(DesignerFrameFidelity,BLSAlwaysOnFrameSpecifier=frame);
+    }
+    Class model=objc_getClass("BLSHEnvironmentDatesModel");
+    if(signature(model,sel_registerName("registerSpecifiers:forDateInterval:"),"v32@0:8@16@24")){
+        %init(DesignerDatesModel,BLSHEnvironmentDatesModel=model);
+    }
+    Class policy=objc_getClass("BLSHInactiveBudgetPolicy");
+    if(signature(policy,sel_registerName("validateAndChargeFutureSpecifier:nextSpecifier:forEnvironment:"),"@40@0:8@16@24@32")){
+        %init(DesignerBudget,BLSHInactiveBudgetPolicy=policy);
     }
 }
 %ctor {
@@ -186,14 +346,15 @@ static void installHooks(void) {
         if(prefs[@"Enabled"] && ![prefs[@"Enabled"] boolValue]) return;
         dispatch_async(dispatch_get_main_queue(), ^{
             installHooks();
-            refreshTimer=[NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer){
+            installScheduler();
+            refreshTimer=[NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer){
                 (void)timer;
                 NSDate *date=[NSDate date];
                 NSTimeInterval sec=floor([date timeIntervalSince1970]);
                 if(sec==lastSecond) return;
                 lastSecond=sec;
                 if(!dateHookInstalled || !secondsHookInstalled || !labelHooksInstalled || !frameHookInstalled) installHooks();
-                refresh(date,NO);
+                @autoreleasepool { refresh(date,NO); }
             }];
             refreshTimer.tolerance=0.025;
             [[NSRunLoop mainRunLoop] addTimer:refreshTimer forMode:NSRunLoopCommonModes];
