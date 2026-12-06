@@ -75,6 +75,6 @@ jobs:
             gh release create "$tag" "${debs[@]}" \
               --target "$GITHUB_SHA" \
               --title "DesignerSeconds RootHide v${version}" \
-              --notes "Designer 1.5.5 refresh companion with independent AOD scheduling and cover-sheet frame updates. No stock font hooks. Experimental; physical device testing required."
+              --notes "DesignerSeconds independent AOD scheduling honors AODSeconds 0.4.13+ enable setting after respring. No changes to the v0.1.4 rendering or frame hooks. Device confirmation required."
           fi
           echo "Release: https://github.com/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"

@@ -140,12 +140,18 @@ static void refresh(NSDate *date, BOOL frame) {
 // Independent scheduling; no stock clock text or font hooks.
 static thread_local unsigned timelineDepth=0;
 static char designerTimelineTag, designerDateTag;
-static BOOL otherSchedulerLoaded(void){
+static BOOL otherSchedulerActive(void){
+    BOOL loaded=NO;
     for(uint32_t i=0;i<_dyld_image_count();i++){
         const char *p=_dyld_get_image_name(i);
-        if(p && strstr(p,"/AODSeconds.dylib"))return YES;
+        if(p && strstr(p,"/AODSeconds.dylib")){loaded=YES;break;}
     }
-    return NO;
+    if(!loaded)return NO;
+    // AODSeconds >= 0.4.13 reads the same preference before installing any hooks.
+    // Both tweaks sample their settings at SpringBoard launch; respring to switch.
+    NSDictionary *prefs=[NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Media/AODSeconds-settings.plist"];
+    id enabled=prefs[@"Enabled"];
+    return [enabled respondsToSelector:@selector(boolValue)] ? [enabled boolValue] : YES;
 }
 static BOOL wantsFrames(void){
     return ownScheduler && objc_getClass("DesignerController") && objc_getClass("DesignerDates") && [NSProcessInfo processInfo].thermalState<NSProcessInfoThermalStateSerious;
@@ -309,7 +315,7 @@ static void installHooks(void) {
     }
 }
 static void installScheduler(void){
-    ownScheduler=!otherSchedulerLoaded();
+    ownScheduler=!otherSchedulerActive();
     Class engine=objc_getClass("BLSHAlwaysOnPresentationEngine");
     if(signature(engine,sel_registerName("startFlipbookAndEnsureCurrent"),"v16@0:8") && signature(engine,sel_registerName("startLiveUpdates"),"v16@0:8")){
         %init(DesignerEngine,BLSHAlwaysOnPresentationEngine=engine);
