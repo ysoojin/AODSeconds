@@ -1,9 +1,9 @@
 Package: com.aodseconds
 Name: AODSeconds
-Version: 0.4.12
+Version: 0.4.13
 Architecture: iphoneos-arm64e
 Description: Native lock screen and always-on display clock seconds for iOS 17 RootHide.
 Maintainer: AODSeconds Project
 Author: AODSeconds Project
 Section: Tweaks
-Depends: mobilesubstrate, firmware (>= 17.0), firmware (<< 18.0)
+Depends: mobilesubstrate, preferenceloader, firmware (>= 17.0), firmware (<< 18.0)

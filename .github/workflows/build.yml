@@ -9,6 +9,7 @@ on:
       - 'AODSeconds.plist'
       - 'control'
       - 'layout/**'
+      - 'aodsecondsprefs/**'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
@@ -51,7 +52,10 @@ jobs:
             dpkg-deb -c "$deb"
             extracted="$(mktemp -d)"
             dpkg-deb -x "$deb" "$extracted"
-            test -z "$(find "$extracted" \( -name AODSecondsSettings.bundle -o -name AODSecondsPrefs.bundle -o -name AODSeconds.plist -path '*/PreferenceLoader/*' \) -print -quit)"
+            test -n "$(find "$extracted" -type f -path '*/Library/PreferenceLoader/Preferences/AODSeconds.plist' -print -quit)"
+            test -n "$(find "$extracted" -type f -path '*/Library/PreferenceBundles/AODSecondsSettings.bundle/AODSecondsSettings' -print -quit)"
+            test -n "$(find "$extracted" -type f -path '*/Library/PreferenceBundles/AODSecondsSettings.bundle/Info.plist' -print -quit)"
+            test -n "$(find "$extracted" -type f -path '*/Library/PreferenceBundles/AODSecondsSettings.bundle/Root.plist' -print -quit)"
             rm -rf "$extracted"
           done
 
@@ -81,6 +85,6 @@ jobs:
             gh release create "$tag" "${debs[@]}" \
               --target "$GITHUB_SHA" \
               --title "AODSeconds RootHide v${version}" \
-              --notes "Native RootHide AODSeconds build for iOS 17. Package ID is com.aodseconds. Uninstall the old package ID before migrating; v0.4.6 removes the Settings pane and enables seconds by default. Compatibility depends on device and jailbreak environment."
+              --notes "Native RootHide AODSeconds build for iOS 17. Package ID is com.aodseconds. v0.4.13 restores the Settings pane and an enable switch applied after respring. Native seconds rendering is unchanged. Compatibility depends on device and jailbreak environment."
           fi
           echo "Release: https://github.com/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"

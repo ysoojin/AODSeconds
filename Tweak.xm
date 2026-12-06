@@ -632,7 +632,9 @@ static void inspectBudgetClasses(void) {
 %end
 %ctor {
     @autoreleasepool {
-        tweakEnabled=YES;
+        NSDictionary *prefs=[NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Media/AODSeconds-settings.plist"];
+        tweakEnabled=prefs[@"Enabled"] ? [prefs[@"Enabled"] boolValue] : YES;
+        if(!tweakEnabled)return;
         guard=[NSObject new];
 
 
